@@ -127,7 +127,7 @@ export const processWhatsAppNotification = async (notificationId) => {
 export const handleInteraktWebhook = async (c) => {
   try {
     const payload = await c.req.json();
-    console.log("🔔 RAW INTERAKT WEBHOOK:", JSON.stringify(payload));
+    
 
     // 1. Only process API template button clicks
     if (payload?.type !== "message_api_clicked") {
