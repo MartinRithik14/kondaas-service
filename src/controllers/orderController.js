@@ -1,8 +1,25 @@
-import { withDatabase, getSystemKeys } from '../utils/config.js';
-import { getZohoAccessToken } from '../utils/zohoAuth.js'; // 🔑 Imported from your utils helper!
+import { withDatabase } from '../utils/config.js';
+import { getZohoAccessToken } from '../utils/zohoAuth.js'; 
+import { uploadToZohoWorkDrive, getOrCreateLeadsSEFolder } from '../utils/uploadToZohoWorkDrive.js';
 import admin from 'firebase-admin';
+import path from 'path';
+import fs from 'fs';
 
 const MONGODB_URI = process.env.MONGODB_URI;
+
+const toPreviewUrl = (url, fileId) => {
+  if (!url && fileId) return `https://workdrive.zoho.in/file/${fileId}`;
+  if (typeof url === "string" && url.includes("/api/v1/download/")) {
+    const extractedId = url.split("/download/")[1];
+    return `https://workdrive.zoho.in/file/${extractedId}`;
+  }
+  return url || "";
+};
+
+const formatZohoUrl = (url) => {
+  if (!url) return "";
+  return String(url).trim();
+};
 
 export const addOrder = async (c) => {
   try {
@@ -1230,31 +1247,135 @@ export const getSurveyorDeals = async (c) => {
   }
 };
 
-//Notes section on Deals on Zoho CRM 
 export const addDealNote = async (c) => {
   try {
-    const { deal_id, content } = await c.req.json();
+    const contentType = c.req.header("content-type") || "";
+    let deal_id, content, state;
+    let imageFiles = [];
 
-    // 1. Validation
+    console.log(`📩 [addDealNote] Incoming request | Content-Type: "${contentType}"`);
+
+    // 1. Parse JSON (text-only) OR multipart/form-data (with single/multiple images)
+    if (contentType.includes("multipart/form-data")) {
+      const body = await c.req.parseBody({ all: true });
+      console.log(`📦 [addDealNote] Multipart keys received:`, Object.keys(body));
+
+      deal_id = Array.isArray(body.deal_id) ? body.deal_id[0] : body.deal_id;
+      content = Array.isArray(body.content) ? body.content[0] : body.content;
+      state = Array.isArray(body.state) ? body.state[0] : body.state;
+
+      // Accept single or multiple files under images / image / files / file
+      const rawFiles = body.images ?? body.image ?? body.files ?? body.file;
+      imageFiles = (Array.isArray(rawFiles) ? rawFiles : rawFiles ? [rawFiles] : []).filter(
+        (f) => f && typeof f === "object" && typeof f.arrayBuffer === "function"
+      );
+
+      if (imageFiles.length > 0) {
+        console.log(
+          `📸 [addDealNote] Photos RECEIVED for Deal [${deal_id}]: ${imageFiles.length} file(s) ->`,
+          imageFiles.map((f) => `${f.name || "unnamed"} (${f.size ?? "?"} bytes)`)
+        );
+      } else {
+        console.log(
+          `⚠️ [addDealNote] Multipart request for Deal [${deal_id}] had NO valid photo files under keys (images/image/files/file).`
+        );
+      }
+    } else {
+      const body = await c.req.json();
+      ({ deal_id, content, state } = body);
+      console.log(
+        `📝 [addDealNote] JSON request (no photos) for Deal [${deal_id}] | Keys:`,
+        Object.keys(body)
+      );
+    }
+
+    const trimmedContent = content ? String(content).trim() : "";
+
+    // 2. Validation (content is optional if at least one image is attached)
     if (!deal_id) {
       return c.json({ error: "Missing required parameter: 'deal_id'" }, 400);
     }
 
-    if (!content || !String(content).trim()) {
-      return c.json({ error: "Missing required parameter: 'content'" }, 400);
+    if (!trimmedContent && imageFiles.length === 0) {
+      return c.json(
+        { error: "Missing required parameter: provide 'content' or at least one image" },
+        400
+      );
     }
 
     return await withDatabase(MONGODB_URI, async (db) => {
-      // 2. Retrieve Zoho Access Token
+      const uploadedLinks = [];
+
+      // 3. Upload images to Zoho WorkDrive "site" folder if present
+      if (imageFiles.length > 0) {
+        console.log(`🔄 [addDealNote] Resolving WorkDrive "site" folder for Deal [${deal_id}] | State: [${state}]`);
+        const siteFolderResponse = await getOrCreateLeadsSEFolder(deal_id, "site", state);
+        const siteFolderId =
+          typeof siteFolderResponse === "object" ? siteFolderResponse.id : siteFolderResponse;
+
+        if (!siteFolderId) {
+          console.error(`❌ [addDealNote] Failed to resolve site folder for Deal [${deal_id}]`);
+          return c.json({ error: "Failed to resolve Zoho WorkDrive site folder" }, 500);
+        }
+
+        for (let i = 0; i < imageFiles.length; i++) {
+          const file = imageFiles[i];
+          const safeName = (file.name || `note_image_${i + 1}.jpg`).replace(/[^\w.\-]/g, "_");
+          const fileName = `Note_${deal_id}_${Date.now()}_${i + 1}_${safeName}`;
+          const tempFilePath = path.join(process.cwd(), fileName);
+
+          try {
+            const buffer = Buffer.from(await file.arrayBuffer());
+            await fs.promises.writeFile(tempFilePath, buffer);
+
+            const uploadResult = await uploadToZohoWorkDrive(
+              tempFilePath,
+              fileName,
+              siteFolderId
+            );
+
+            console.log(`☁️ [addDealNote] WorkDrive upload result [${i + 1}]:`, JSON.stringify(uploadResult));
+
+            const previewUrl = uploadResult?.fileId
+              ? `https://workdrive.zoho.in/file/${uploadResult.fileId}`
+              : toPreviewUrl(uploadResult?.url, uploadResult?.fileId);
+
+            if (previewUrl) {
+              uploadedLinks.push(formatZohoUrl(previewUrl));
+            } else {
+              console.warn(`⚠️ [addDealNote] No previewUrl generated for file [${fileName}]`);
+            }
+          } finally {
+            fs.unlink(tempFilePath, (err) => {
+              if (err && err.code !== "ENOENT") {
+                console.error("❌ Error deleting temp note image:", err.message);
+              }
+            });
+          }
+        }
+      }
+
+      // 4. Build Note_Content with navigable individual links
+      let finalNoteContent = trimmedContent;
+      if (uploadedLinks.length > 0) {
+        const linksText =
+          uploadedLinks.length === 1
+            ? `Image: ${uploadedLinks[0]}`
+            : `Images:\n${uploadedLinks.map((url, idx) => `${idx + 1}. ${url}`).join("\n")}`;
+
+        finalNoteContent = finalNoteContent
+          ? `${finalNoteContent}\n\n${linksText}`
+          : linksText;
+      }
+
+      // 5. Retrieve Zoho Access Token & Attach Note to Deal
       const zohoToken = await getZohoAccessToken(db);
 
-      // 3. Prepare Note Payload for Zoho CRM
       const notePayload = {
         Note_Title: "Note",
-        Note_Content: String(content).trim()
+        Note_Content: finalNoteContent
       };
 
-      // 4. Attach Note to Deal via Related List Endpoint
       const zohoResponse = await fetch(`https://www.zohoapis.in/crm/v8/Deals/${deal_id}/Notes`, {
         method: "POST",
         headers: {
@@ -1277,10 +1398,13 @@ export const addDealNote = async (c) => {
         );
       }
 
-      console.log(`✅ Note added to Deal [${deal_id}] successfully`);
+      console.log(
+        `✅ Note added to Deal [${deal_id}] successfully | Photos received: ${imageFiles.length} | Links attached: ${uploadedLinks.length}`
+      );
       return c.json({
         success: true,
         message: "Note added successfully",
+        uploadedImages: uploadedLinks,
         data: result.data?.[0] || result
       });
     });
@@ -1289,7 +1413,6 @@ export const addDealNote = async (c) => {
     return c.json({ error: "Internal Server Error", details: error.message }, 500);
   }
 };
-
 
 
 export const zohoDealCreatedWebhook = async (c) => {
