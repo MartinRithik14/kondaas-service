@@ -192,19 +192,21 @@ export const saveDealDistance = async (c) => {
       deal_name,
       mobile,
       surveyor_name,
-      type, // Pass "installation" for multi-day installation tracking
-      // Existing mobile-calculated fields preserved as before
+      type, // "installation" for multi-day array tracking, otherwise "surveyor"
       to_home,
       to_office,
-      // Coordinates needed strictly for server-side to_site calculation
       start_latitude,
       start_longitude,
       site_latitude,
       site_longitude,
+      home_latitude,
+      home_longitude,
       start_lat,
       start_lng,
       site_lat,
-      site_lng
+      site_lng,
+      home_lat,
+      home_lng
     } = body;
 
     // Resolve lat/lng from common naming variants
@@ -212,18 +214,140 @@ export const saveDealDistance = async (c) => {
     const resolvedStartLng = start_longitude ?? start_lng;
     const resolvedSiteLat = site_latitude ?? site_lat;
     const resolvedSiteLng = site_longitude ?? site_lng;
+    const resolvedHomeLat = home_latitude ?? home_lat;
+    const resolvedHomeLng = home_longitude ?? home_lng;
 
-    // 1. Mandatory validation
-    if (
-      !deal_id ||
-      !deal_name ||
-      !mobile ||
-      !surveyor_name ||
-      resolvedStartLat === undefined ||
-      resolvedStartLng === undefined ||
-      resolvedSiteLat === undefined ||
-      resolvedSiteLng === undefined
-    ) {
+    const hasStartAndSiteCoords =
+      resolvedStartLat !== undefined &&
+      resolvedStartLat !== null &&
+      resolvedStartLng !== undefined &&
+      resolvedStartLng !== null &&
+      resolvedSiteLat !== undefined &&
+      resolvedSiteLat !== null &&
+      resolvedSiteLng !== undefined &&
+      resolvedSiteLng !== null;
+
+    const hasHomeCoords =
+      resolvedHomeLat !== undefined &&
+      resolvedHomeLat !== null &&
+      resolvedHomeLng !== undefined &&
+      resolvedHomeLng !== null;
+
+    const isInstallation = type && String(type).toLowerCase() === "installation";
+    const timestamp = new Date();
+
+    // =========================================================================
+    // FLOW A: Home-Only Update (Fetch site_location from deal_distance)
+    // =========================================================================
+    if (hasHomeCoords && !hasStartAndSiteCoords) {
+      if (!deal_id) {
+        return c.json({ error: "deal_id is required!" }, 400);
+      }
+
+      return await withDatabase(MONGODB_URI, async (db) => {
+        const collection = db.collection("deal_distance");
+
+        // Build query to find the matching deal_distance record
+        const query = { deal_id };
+        if (isInstallation) {
+          query.type = "installation";
+        } else {
+          query.type = { $ne: "installation" };
+          if (surveyor_name) query.surveyor_name = surveyor_name;
+        }
+
+        // Grab the latest matching record
+        const existingRecord = await collection.findOne(query, {
+          sort: { createdAt: -1 }
+        });
+
+        if (
+          !existingRecord ||
+          !existingRecord.site_location ||
+          existingRecord.site_location.latitude === undefined ||
+          existingRecord.site_location.longitude === undefined
+        ) {
+          return c.json(
+            { error: "No existing deal_distance record with site_location found for this deal_id!" },
+            404
+          );
+        }
+
+        const calculatedToHomeKm = await fetchGoogleDistanceKm(
+          existingRecord.site_location.latitude,
+          existingRecord.site_location.longitude,
+          resolvedHomeLat,
+          resolvedHomeLng
+        );
+
+        const homeLocation = {
+          latitude: Number(resolvedHomeLat),
+          longitude: Number(resolvedHomeLng)
+        };
+
+        // --- Surveyor Home Update ---
+        if (!isInstallation) {
+          await collection.updateOne(
+            { _id: existingRecord._id },
+            {
+              $set: {
+                to_home: calculatedToHomeKm,
+                home_location: homeLocation,
+                updatedAt: timestamp
+              }
+            }
+          );
+
+          return c.json(
+            {
+              message: "Surveyor home distance updated successfully",
+              to_home: calculatedToHomeKm
+            },
+            200
+          );
+        }
+
+        // --- Installation Home Update (Updates totals + latest trip entry) ---
+        const updateSet = {
+          home_location: homeLocation,
+          updatedAt: timestamp
+        };
+
+        if (Array.isArray(existingRecord.trips) && existingRecord.trips.length > 0) {
+          const lastIdx = existingRecord.trips.length - 1;
+          updateSet[`trips.${lastIdx}.to_home`] = calculatedToHomeKm;
+          updateSet[`trips.${lastIdx}.home_location`] = homeLocation;
+        }
+
+        await collection.updateOne(
+          { _id: existingRecord._id },
+          {
+            $inc: {
+              to_home: calculatedToHomeKm,
+              total_to_home: calculatedToHomeKm
+            },
+            $set: updateSet
+          }
+        );
+
+        const newTotalHome =
+          (existingRecord.total_to_home || existingRecord.to_home || 0) + calculatedToHomeKm;
+
+        return c.json(
+          {
+            message: "Installation home distance updated successfully",
+            day_to_home: calculatedToHomeKm,
+            total_to_home: Number(newTotalHome.toFixed(2))
+          },
+          200
+        );
+      });
+    }
+
+    // =========================================================================
+    // FLOW B: Standard Start -> Site Flow (with optional Site -> Home)
+    // =========================================================================
+    if (!deal_id || !deal_name || !mobile || !surveyor_name || !hasStartAndSiteCoords) {
       return c.json(
         {
           error: "deal_id, deal_name, mobile, surveyor_name, and valid start/site coordinates are required!"
@@ -232,16 +356,25 @@ export const saveDealDistance = async (c) => {
       );
     }
 
-    // 2. Compute to_site distance exclusively using Google Maps API
-    const calculatedToSiteKm = await fetchGoogleDistanceKm(
-      resolvedStartLat,
-      resolvedStartLng,
-      resolvedSiteLat,
-      resolvedSiteLng
-    );
+    // Compute to_site (Start -> Site) and optional to_home (Site -> Home) in parallel
+    const [calculatedToSiteKm, calculatedToHomeKm] = await Promise.all([
+      fetchGoogleDistanceKm(
+        resolvedStartLat,
+        resolvedStartLng,
+        resolvedSiteLat,
+        resolvedSiteLng
+      ),
+      hasHomeCoords
+        ? fetchGoogleDistanceKm(
+            resolvedSiteLat,
+            resolvedSiteLng,
+            resolvedHomeLat,
+            resolvedHomeLng
+          )
+        : Promise.resolve(null)
+    ]);
 
-    const isInstallation = type && String(type).toLowerCase() === "installation";
-    const timestamp = new Date();
+    const finalToHome = hasHomeCoords ? calculatedToHomeKm : to_home;
 
     const currentTrip = {
       date: timestamp,
@@ -256,8 +389,14 @@ export const saveDealDistance = async (c) => {
       }
     };
 
-    if (to_home !== undefined && to_home !== null) {
-      currentTrip.to_home = to_home;
+    if (hasHomeCoords) {
+      currentTrip.home_location = {
+        latitude: Number(resolvedHomeLat),
+        longitude: Number(resolvedHomeLng)
+      };
+    }
+    if (finalToHome !== undefined && finalToHome !== null) {
+      currentTrip.to_home = finalToHome;
     }
     if (to_office !== undefined && to_office !== null) {
       currentTrip.to_office = to_office;
@@ -266,16 +405,11 @@ export const saveDealDistance = async (c) => {
     return await withDatabase(MONGODB_URI, async (db) => {
       const collection = db.collection("deal_distance");
 
-      const existingRecord = await collection.findOne({ deal_id });
-
-      // --- Surveyor Flow: Maintain strict single-record rule ---
+      // --- Surveyor Flow: Always insert a new record ---
       if (!isInstallation) {
-        if (existingRecord) {
-          return c.json({ error: "A distance record for this deal_id already exists!" }, 409);
-        }
-
         const distanceData = {
           deal_id,
+          type: "surveyor",
           deal_name,
           mobile,
           state,
@@ -286,23 +420,28 @@ export const saveDealDistance = async (c) => {
           createdAt: timestamp
         };
 
-        if (to_home !== undefined && to_home !== null) distanceData.to_home = to_home;
+        if (currentTrip.home_location) distanceData.home_location = currentTrip.home_location;
+        if (finalToHome !== undefined && finalToHome !== null) distanceData.to_home = finalToHome;
         if (to_office !== undefined && to_office !== null) distanceData.to_office = to_office;
 
         await collection.insertOne(distanceData);
         return c.json({ message: "Deal distance saved successfully" }, 201);
       }
 
-      // --- Installation Flow: Cumulative & Multi-Day Trip Tracking ---
-      if (!existingRecord) {
-        // Day 1: Create the initial tracking document
+      // --- Installation Flow: Single document per deal with daily trips array ---
+      const existingInstallation = await collection.findOne({
+        deal_id,
+        type: "installation"
+      });
+
+      if (!existingInstallation) {
         const initialInstallationData = {
           deal_id,
           type: "installation",
           deal_name,
           mobile,
           state,
-          surveyor_name, // Engineer name
+          surveyor_name,
           to_site: calculatedToSiteKm,
           total_to_site: calculatedToSiteKm,
           trip_count: 1,
@@ -313,8 +452,18 @@ export const saveDealDistance = async (c) => {
           updatedAt: timestamp
         };
 
-        if (to_home !== undefined && to_home !== null) initialInstallationData.to_home = to_home;
-        if (to_office !== undefined && to_office !== null) initialInstallationData.to_office = to_office;
+        if (currentTrip.home_location) {
+          initialInstallationData.home_location = currentTrip.home_location;
+        }
+        if (finalToHome !== undefined && finalToHome !== null) {
+          initialInstallationData.to_home = finalToHome;
+          if (typeof finalToHome === "number") {
+            initialInstallationData.total_to_home = finalToHome;
+          }
+        }
+        if (to_office !== undefined && to_office !== null) {
+          initialInstallationData.to_office = to_office;
+        }
 
         await collection.insertOne(initialInstallationData);
 
@@ -322,11 +471,20 @@ export const saveDealDistance = async (c) => {
           message: "Installation distance initialized (Day 1)",
           trip_number: 1,
           day_to_site: calculatedToSiteKm,
-          total_to_site: calculatedToSiteKm
+          total_to_site: calculatedToSiteKm,
+          ...(finalToHome !== undefined && finalToHome !== null
+            ? { day_to_home: finalToHome, total_to_home: finalToHome }
+            : {})
         }, 201);
       } else {
-        // Day 2+: Increment distance and push new trip
-        const nextTripNumber = (existingRecord.trips?.length || existingRecord.trip_count || 1) + 1;
+        const nextTripNumber =
+          (existingInstallation.trips?.length || existingInstallation.trip_count || 1) + 1;
+
+        const incFields = {
+          to_site: calculatedToSiteKm,
+          total_to_site: calculatedToSiteKm,
+          trip_count: 1
+        };
 
         const updateFields = {
           updatedAt: timestamp,
@@ -334,30 +492,49 @@ export const saveDealDistance = async (c) => {
           site_location: currentTrip.site_location
         };
 
-        if (to_home !== undefined && to_home !== null) updateFields.to_home = to_home;
-        if (to_office !== undefined && to_office !== null) updateFields.to_office = to_office;
+        if (currentTrip.home_location) {
+          updateFields.home_location = currentTrip.home_location;
+        }
 
-        const updateOps = {
-          $inc: {
-            to_site: calculatedToSiteKm,
-            total_to_site: calculatedToSiteKm,
-            trip_count: 1
-          },
-          $set: updateFields,
-          $push: {
-            trips: { trip_number: nextTripNumber, ...currentTrip }
+        if (typeof finalToHome === "number") {
+          incFields.to_home = finalToHome;
+          incFields.total_to_home = finalToHome;
+        } else if (finalToHome !== undefined && finalToHome !== null) {
+          updateFields.to_home = finalToHome;
+        }
+
+        if (to_office !== undefined && to_office !== null) {
+          updateFields.to_office = to_office;
+        }
+
+        await collection.updateOne(
+          { _id: existingInstallation._id },
+          {
+            $inc: incFields,
+            $set: updateFields,
+            $push: {
+              trips: { trip_number: nextTripNumber, ...currentTrip }
+            }
           }
-        };
+        );
 
-        await collection.updateOne({ deal_id }, updateOps);
-
-        const newTotal = (existingRecord.total_to_site || existingRecord.to_site || 0) + calculatedToSiteKm;
+        const newTotalSite =
+          (existingInstallation.total_to_site || existingInstallation.to_site || 0) +
+          calculatedToSiteKm;
+        const newTotalHome =
+          typeof finalToHome === "number"
+            ? (existingInstallation.total_to_home || existingInstallation.to_home || 0) +
+              finalToHome
+            : undefined;
 
         return c.json({
           message: `Installation distance added (Day ${nextTripNumber})`,
           trip_number: nextTripNumber,
           day_to_site: calculatedToSiteKm,
-          total_to_site: Number(newTotal.toFixed(2))
+          total_to_site: Number(newTotalSite.toFixed(2)),
+          ...(newTotalHome !== undefined
+            ? { day_to_home: finalToHome, total_to_home: Number(newTotalHome.toFixed(2)) }
+            : {})
         }, 200);
       }
     });
