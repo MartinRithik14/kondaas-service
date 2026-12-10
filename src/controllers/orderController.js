@@ -77,14 +77,14 @@ export const addOrder = async (c) => {
 export const rejectOrder = async (c) => {
   try {
     const body = await c.req.json();
-    const { 
-      deal_id, 
+    const {
+      deal_id,
       dealId,
-      customerMobile, 
-      surveyorNumber, 
-      comment, 
-      receivedAt, 
-      name,  
+      customerMobile,
+      surveyorNumber,
+      comment,
+      receivedAt,
+      name,
     } = body;
 
     const targetDealId = deal_id || dealId;
@@ -95,8 +95,8 @@ export const rejectOrder = async (c) => {
 
     return await withDatabase(MONGODB_URI, async (db) => {
       // 1. Fetch current deal record to capture assignedBy, assignedAt, and correct deal_id
-      const dealFilter = targetDealId 
-        ? { deal_id: String(targetDealId) } 
+      const dealFilter = targetDealId
+        ? { deal_id: String(targetDealId) }
         : { mobile: customerMobile };
 
       const existingDeal = await db.collection("deals").findOne(dealFilter);
@@ -144,7 +144,7 @@ export const rejectOrder = async (c) => {
 
       console.log(`🔄 Deal updated to status: rejected, assignment cleared. Matched: ${dealUpdateResult.matchedCount}, Modified: ${dealUpdateResult.modifiedCount}`);
 
-     
+
       let zohoSyncWarning = null;
       if (resolvedDealId) {
         try {
@@ -241,8 +241,8 @@ export const rejectOrder = async (c) => {
         console.error("⚠️ Non-blocking warning: Failed to send Admin notification:", pushErr.message);
       }
 
-      return c.json({ 
-        success: true, 
+      return c.json({
+        success: true,
         message: "Order rejection cataloged, deal reset, and Admin notified.",
         rejectionId: rejectionMongoId,
         ...(zohoSyncWarning ? { warning: zohoSyncWarning } : {})
@@ -257,22 +257,22 @@ export const rejectOrder = async (c) => {
 export const completeOrder = async (c) => {
   try {
     const body = await c.req.json();
-    const { 
-      deal_id, 
-       
-      customerMobile, 
-      surveyorNumber, 
-      receivedAt, 
-      name, 
-      address 
+    const {
+      deal_id,
+
+      customerMobile,
+      surveyorNumber,
+      receivedAt,
+      name,
+      address
     } = body;
 
     const targetDealId = deal_id;
 
     return await withDatabase(MONGODB_URI, async (db) => {
       // 1. Fetch current deal record to capture assignedBy, assignedAt, assignedTo, and correct deal_id
-      const dealFilter = targetDealId 
-        ? { deal_id: String(targetDealId) } 
+      const dealFilter = targetDealId
+        ? { deal_id: String(targetDealId) }
         : { mobile: customerMobile };
 
       const existingDeal = await db.collection("deals").findOne(dealFilter);
@@ -282,8 +282,8 @@ export const completeOrder = async (c) => {
       const assignedBy = existingDeal?.CreatedBy || null;
       const assignedAt = existingDeal?.assignedAt || null;
 
-      const completedTimestamp = receivedAt 
-        ? new Date(Number(receivedAt)).toISOString() 
+      const completedTimestamp = receivedAt
+        ? new Date(Number(receivedAt)).toISOString()
         : new Date().toISOString();
 
       // 2. Insert audit snapshot into surveyor_complete collection
@@ -320,8 +320,8 @@ export const completeOrder = async (c) => {
 
       console.log(`🎯 Deal updated to status: Completed. Matched: ${dealUpdateResult.matchedCount}, Modified: ${dealUpdateResult.modifiedCount}`);
 
-      return c.json({ 
-        success: true, 
+      return c.json({
+        success: true,
         message: "Order completion cataloged locally and deal marked as completed.",
         completedId: completionMongoId
       });
@@ -389,11 +389,11 @@ export const updateSurveyStatus = async (c) => {
     }
 
     // Fallback if the requested value doesn't match your system options
-    if (!zohoValue) { 
+    if (!zohoValue) {
       return c.json({
         error: `Validation Error: '${status}' is not recognized. Must be one of: scheduled, rejected, completed, accepted, inprogress`
       }, 400);
-    } 
+    }
 
     return await withDatabase(MONGODB_URI, async (db) => {
       // 🔐 Grab active authorization credentials dynamically out of your RAM/Atlas cache
@@ -463,6 +463,105 @@ export const updateSurveyStatus = async (c) => {
   }
 };
 
+const TASK_FIELDS = [
+  "revisitStatus",
+  "ebWorkStatus",
+  "documentCollectionStatus",
+  "advancePaymentCollectionStatus",
+];
+const VALID_STATUSES = ["Pending", "Completed"];
+
+export const updateDealFollowUp = async (c) => {
+  try {
+    const body = await c.req.json();
+    const { deal_id, followUpNumber, dealDone } = body;
+
+    if (!deal_id) {
+      return c.json({ error: "deal_id is required" }, 400);
+    }
+
+    return await withDatabase(MONGODB_URI, async (db) => {
+      const dealsCol = db.collection("deals");
+      const existingDeal = await dealsCol.findOne({ deal_id: String(deal_id) });
+
+      if (!existingDeal) {
+        return c.json({ error: "Deal not found" }, 404);
+      }
+
+      const updateFields = { updatedAt: new Date() };
+
+      // 1. Assign or Reassign Follow-Up Number
+      if (followUpNumber) {
+        let cleanNumber = String(followUpNumber).replace(/\D/g, "");
+        if (cleanNumber.length === 12 && cleanNumber.startsWith("91")) {
+          cleanNumber = cleanNumber.substring(2);
+        }
+        if (cleanNumber.length !== 10) {
+          return c.json({ error: "Invalid followUpNumber" }, 400);
+        }
+
+        updateFields.followUpAssignedTo = cleanNumber;
+        updateFields.followUpAssignedAt = new Date().toISOString();
+
+        // Initialize any missing task fields to "Pending" (safe for reassignment)
+        for (const field of TASK_FIELDS) {
+          if (!existingDeal[field]) {
+            updateFields[field] = "Pending";
+          }
+        }
+
+        if (existingDeal.dealDone === undefined) {
+          updateFields.dealDone = false;
+        }
+      }
+
+      // 2. Apply any task statuses sent in this request (overrides "Pending" on first hit)
+      for (const field of TASK_FIELDS) {
+        if (body[field] !== undefined) {
+          if (!VALID_STATUSES.includes(body[field])) {
+            return c.json(
+              { error: `Invalid value for ${field}. Use "Pending" or "Completed"` },
+              400
+            );
+          }
+          updateFields[field] = body[field];
+        }
+      }
+
+      // 3. Mark Deal Completely Done (optional)
+      if (typeof dealDone === "boolean") {
+        updateFields.dealDone = dealDone;
+        if (dealDone) {
+          updateFields.dealDoneAt = new Date().toISOString();
+        }
+      }
+
+      if (Object.keys(updateFields).length === 1) {
+        return c.json({ error: "No valid fields provided to update" }, 400);
+      }
+
+      await dealsCol.updateOne(
+        { deal_id: String(deal_id) },
+        { $set: updateFields }
+      );
+
+      return c.json(
+        {
+          success: true,
+          message: "Deal follow-up updated successfully",
+          updatedFields: updateFields,
+        },
+        200
+      );
+    });
+  } catch (err) {
+    console.error("❌ updateDealFollowUp Error:", err.message);
+    return c.json({ error: "Internal server error" }, 500);
+  }
+};
+
+
+
 export const getOrders = async (c) => {
   try {
     return await withDatabase(MONGODB_URI, async (db) => {
@@ -485,12 +584,12 @@ export const getOrders = async (c) => {
           email: deal.Email || deal.email || null,
 
           city: deal.city || deal.City || null,
-          address: deal.street ||deal.address || null,
+          address: deal.street || deal.address || null,
           latitude: deal.Address_Coordinates_Latitude || deal.Latitude || deal.latitude || null,
           longitude: deal.Address_Coordinates_Longitude || deal.Longitude || deal.longitude || null,
 
           comment: deal.Description || deal.comment || "",
-          
+
           siteSurveyStatus: cleanedSurveyStatus || "accepted",
 
           date: deal.Created_Time || deal.date || deal.createdAt || null
@@ -878,7 +977,7 @@ export const zohoWorkflowAssignment = async (c) => {
       } else {
         // Fallback case if Zoho sends un-bundled standard text
         CreatedBy = rawCreatedBy.trim();
-        District = payload.District?.trim() || null; 
+        District = payload.District?.trim() || null;
         SubDistrict = payload.Sub_District?.trim() || null;
         GoogleLocation = payload.Google_Location?.trim() || null;
         postalCode = payload.postal_code?.trim() || null;
@@ -970,7 +1069,7 @@ export const zohoWorkflowAssignment = async (c) => {
 
       await db.collection("deals").updateOne(
         { deal_id: id },
-        { 
+        {
           $set: fullDealPayload,
           $setOnInsert: {
             createdAt: new Date(),
@@ -1086,7 +1185,12 @@ export const getSurveyorDeals = async (c) => {
     const skip = (page - 1) * limit;
 
     return await withDatabase(MONGODB_URI, async (db) => {
-      const filter = { assignedTo: surveyorNumber };
+      const filter = {
+        $or: [
+          { assignedTo: surveyorNumber },
+          { followUpAssignedTo: surveyorNumber }
+        ]
+      };
 
       // 3. Run query and total count concurrently for performance
       const [assignedDeals, totalDeals] = await Promise.all([

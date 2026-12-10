@@ -1,10 +1,11 @@
 import { Hono } from 'hono';
-import { addOrder,addDealNote,zohoDealCreatedWebhook,rejectOrder,getOrders,getAdminRejections,getAdminCompletions,deleteOrder,completeOrder,updateSurveyStatus,handleZohoDealWebhook,assignDealToSurveyor,zohoWorkflowAssignment,getSurveyorDeals } from '../controllers/orderController.js';
+import { addOrder,updateDealFollowUp,addDealNote,zohoDealCreatedWebhook,rejectOrder,getOrders,getAdminRejections,getAdminCompletions,deleteOrder,completeOrder,updateSurveyStatus,handleZohoDealWebhook,assignDealToSurveyor,zohoWorkflowAssignment,getSurveyorDeals } from '../controllers/orderController.js';
 
 const orderRoutes = new Hono();
 
 orderRoutes.post('/add', addOrder);
 orderRoutes.post('/note', addDealNote);
+orderRoutes.put('/followup', updateDealFollowUp);
 orderRoutes.post('/reject', rejectOrder);
 orderRoutes.post('/complete', completeOrder);
 orderRoutes.get('/all', getOrders);
