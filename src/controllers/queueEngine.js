@@ -460,15 +460,7 @@ function formatToWebhookDateString(isoString) {
 //Deals Sync function!!!
 
 export async function handleZohoDealsSafetySync(db, task) {
-  // 🎯 THE FIX: capture the run's START time right here, before any fetch
-  // or upsert happens. This — not the completion time — is what gets
-  // stored as lastRunAt on success. Why: if a deal changes in Zoho at
-  // 10:00:30, mid-run, and this run started at 10:00:00 but finishes at
-  // 10:01:00, storing the COMPLETION time (10:01) as lastRunAt means the
-  // next run's window starts AFTER that 10:00:30 change — permanently
-  // missing it if it wasn't captured in this run's own fetch. Anchoring to
-  // the START time guarantees the next run's window always reaches back to
-  // before anything that could have changed during this run's execution.
+
   const runStartTime = new Date();
 
   try {
@@ -554,7 +546,7 @@ export async function handleZohoDealsSafetySync(db, task) {
       "Roof_Type",
       "Site_Survey_Status",
       "Site_Engineer_Contact", // ⚡ NEW: direct phone field, replaces the Service_Agents_Name phone lookup
-      "Service_Agents_Name" // Lookup field -> returns { id, name } — kept only for the display name now
+      "Sercice_Agents" // Lookup field -> returns { id, name } — kept only for the display name now
     ].join(",");
 
     while (hasMoreRecords) {
@@ -621,7 +613,7 @@ export async function handleZohoDealsSafetySync(db, task) {
         // field, ServiceAgentName below) — the phone no longer comes from
         // here, so there's no second API call and nothing that can fail
         // or rate-limit on a per-deal basis anymore.
-        const serviceAgentName = deal.Service_Agents_Name?.name || null;
+        const serviceAgentName = deal.Sercice_Agents?.name || null;
 
         // ⚡ THE CHANGE: surveyor phone now comes straight from
         // Site_Engineer_Contact, already present in this same fetch —

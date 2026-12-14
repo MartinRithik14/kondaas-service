@@ -1196,9 +1196,9 @@ export const getSurveyorDeals = async (c) => {
       return c.json({ error: "Missing surveyor identity verification parameter" }, 400);
     }
 
-    // 2. Parse and sanitize pagination parameters with sensible defaults
+    // 2. Fixed pagination limit (always 20 cards per page)
     const page = Math.max(1, parseInt(query.page || "1", 10));
-    const limit = Math.max(1, Math.min(100, parseInt(query.limit || "10", 10))); // Default 10, capped at 100
+    const limit = 20;
     const skip = (page - 1) * limit;
 
     return await withDatabase(MONGODB_URI, async (db) => {
@@ -1209,11 +1209,11 @@ export const getSurveyorDeals = async (c) => {
         ]
       };
 
-      // 3. Run query and total count concurrently for performance
+      // 3. Run query (with _id tie-breaker for stable pagination) and total count concurrently
       const [assignedDeals, totalDeals] = await Promise.all([
         db.collection("deals")
           .find(filter)
-          .sort({ assignedAt: -1 }) // Newest jobs always first
+          .sort({ assignedAt: -1, _id: -1 }) // Newest jobs first, deterministic tie-breaker
           .skip(skip)
           .limit(limit)
           .toArray(),
