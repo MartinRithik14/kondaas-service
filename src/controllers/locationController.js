@@ -193,6 +193,9 @@ export const saveDealDistance = async (c) => {
       mobile,
       surveyor_name,
       type, // "installation" for multi-day array tracking, otherwise "surveyor"
+      visit_count,
+      visitCount,
+      no_of_visits,
       to_home,
       to_office,
       start_latitude,
@@ -216,6 +219,18 @@ export const saveDealDistance = async (c) => {
     const resolvedSiteLng = site_longitude ?? site_lng;
     const resolvedHomeLat = home_latitude ?? home_lat;
     const resolvedHomeLng = home_longitude ?? home_lng;
+
+    // Resolve optional visit_count
+    const rawVisitCount = visit_count ?? visitCount ?? no_of_visits;
+    const hasVisitCount =
+      rawVisitCount !== undefined &&
+      rawVisitCount !== null &&
+      String(rawVisitCount).trim() !== "";
+    const parsedVisitCount = hasVisitCount
+      ? Number.isNaN(Number(rawVisitCount))
+        ? rawVisitCount
+        : Number(rawVisitCount)
+      : undefined;
 
     const hasStartAndSiteCoords =
       resolvedStartLat !== undefined &&
@@ -287,15 +302,19 @@ export const saveDealDistance = async (c) => {
 
         // --- Surveyor Home Update ---
         if (!isInstallation) {
+          const surveyorHomeSet = {
+            to_home: calculatedToHomeKm,
+            home_location: homeLocation,
+            updatedAt: timestamp
+          };
+
+          if (hasVisitCount) {
+            surveyorHomeSet.visit_count = parsedVisitCount;
+          }
+
           await collection.updateOne(
             { _id: existingRecord._id },
-            {
-              $set: {
-                to_home: calculatedToHomeKm,
-                home_location: homeLocation,
-                updatedAt: timestamp
-              }
-            }
+            { $set: surveyorHomeSet }
           );
 
           return c.json(
@@ -313,10 +332,17 @@ export const saveDealDistance = async (c) => {
           updatedAt: timestamp
         };
 
+        if (hasVisitCount) {
+          updateSet.visit_count = parsedVisitCount;
+        }
+
         if (Array.isArray(existingRecord.trips) && existingRecord.trips.length > 0) {
           const lastIdx = existingRecord.trips.length - 1;
           updateSet[`trips.${lastIdx}.to_home`] = calculatedToHomeKm;
           updateSet[`trips.${lastIdx}.home_location`] = homeLocation;
+          if (hasVisitCount) {
+            updateSet[`trips.${lastIdx}.visit_count`] = parsedVisitCount;
+          }
         }
 
         await collection.updateOne(
@@ -401,6 +427,9 @@ export const saveDealDistance = async (c) => {
     if (to_office !== undefined && to_office !== null) {
       currentTrip.to_office = to_office;
     }
+    if (hasVisitCount) {
+      currentTrip.visit_count = parsedVisitCount;
+    }
 
     return await withDatabase(MONGODB_URI, async (db) => {
       const collection = db.collection("deal_distance");
@@ -423,6 +452,7 @@ export const saveDealDistance = async (c) => {
         if (currentTrip.home_location) distanceData.home_location = currentTrip.home_location;
         if (finalToHome !== undefined && finalToHome !== null) distanceData.to_home = finalToHome;
         if (to_office !== undefined && to_office !== null) distanceData.to_office = to_office;
+        if (hasVisitCount) distanceData.visit_count = parsedVisitCount;
 
         await collection.insertOne(distanceData);
         return c.json({ message: "Deal distance saved successfully" }, 201);
@@ -463,6 +493,9 @@ export const saveDealDistance = async (c) => {
         }
         if (to_office !== undefined && to_office !== null) {
           initialInstallationData.to_office = to_office;
+        }
+        if (hasVisitCount) {
+          initialInstallationData.visit_count = parsedVisitCount;
         }
 
         await collection.insertOne(initialInstallationData);
@@ -505,6 +538,10 @@ export const saveDealDistance = async (c) => {
 
         if (to_office !== undefined && to_office !== null) {
           updateFields.to_office = to_office;
+        }
+
+        if (hasVisitCount) {
+          updateFields.visit_count = parsedVisitCount;
         }
 
         await collection.updateOne(
