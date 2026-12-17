@@ -398,11 +398,13 @@ export const whitelistUser = async (c) => {
 
 export const getDealDistance = async (c) => {
   try {
-    
+    const mobile = c.req.query("mobile")?.trim();
+    const filter = mobile ? { mobile } : {};
+
     return await withDatabase(MONGODB_URI, async (db) => {
       const collection = db.collection("deal_distance");
 
-      const records = await collection.find({}).toArray();
+      const records = await collection.find(filter).toArray();
       return c.json({ success: true, count: records.length, data: records }, 200);
     });
 
@@ -411,21 +413,68 @@ export const getDealDistance = async (c) => {
   }
 };
 
+const isValidDateStr = (dateStr) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+  const parsed = new Date(`${dateStr}T00:00:00.000Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === dateStr;
+};
 
 export const getAllAttendance = async (c) => {
   try {
-    return await withDatabase(MONGODB_URI, async (db) => {
-      // 1. Fetch all documents from the attendance collection
-      const docs = await db.collection("attendance").find({}).toArray();
+    const phoneNo = (c.req.query("phoneNo") || c.req.query("mobile") || "").trim();
+    const from = (c.req.query("from") || "").trim();
+    const to = (c.req.query("to") || "").trim();
 
-      // 2. Map documents to clean, standardized response objects
-      const result = docs.map((doc) => ({
-        id: doc._id ? doc._id.toString() : null,
-        phoneNo: doc.phoneNo || null,
-        role: doc.role || null,
-        history: doc.history || [],
-        updatedAt: doc.updatedAt || null
-      }));
+    if (from && !isValidDateStr(from)) {
+      return c.json({ error: "Invalid 'from' date format. Expected YYYY-MM-DD." }, 400);
+    }
+
+    if (to && !isValidDateStr(to)) {
+      return c.json({ error: "Invalid 'to' date format. Expected YYYY-MM-DD." }, 400);
+    }
+
+    if (from && to && from > to) {
+      return c.json({ error: "'from' date cannot be after 'to' date." }, 400);
+    }
+
+    const hasDateRange = Boolean(from || to);
+
+    // Narrow down documents at the DB level first
+    const mongoFilter = {};
+    if (phoneNo) mongoFilter.phoneNo = phoneNo;
+
+    if (hasDateRange) {
+      const dateCondition = {};
+      if (from) dateCondition.$gte = from;
+      if (to) dateCondition.$lte = to;
+      mongoFilter.history = { $elemMatch: { date: dateCondition } };
+    }
+
+    return await withDatabase(MONGODB_URI, async (db) => {
+      const docs = await db.collection("attendance").find(mongoFilter).toArray();
+
+      const result = docs
+        .map((doc) => {
+          let filteredHistory = Array.isArray(doc.history) ? doc.history : [];
+
+          if (hasDateRange) {
+            filteredHistory = filteredHistory.filter((entry) => {
+              if (!entry?.date || typeof entry.date !== "string") return false;
+              if (from && entry.date < from) return false;
+              if (to && entry.date > to) return false;
+              return true;
+            });
+          }
+
+          return {
+            id: doc._id ? doc._id.toString() : null,
+            phoneNo: doc.phoneNo || null,
+            role: doc.role || null,
+            history: filteredHistory,
+            updatedAt: doc.updatedAt || null
+          };
+        })
+        .filter((doc) => (hasDateRange ? doc.history.length > 0 : true));
 
       return c.json(result);
     });
