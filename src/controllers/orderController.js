@@ -577,49 +577,126 @@ export const updateDealFollowUp = async (c) => {
   }
 };
 
+const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+  export const getOrders = async (c) => {
+    try {
+      const query = c.req.query();
+      const dealName = (query.deal_name || "").trim();
 
-export const getOrders = async (c) => {
-  try {
-    return await withDatabase(MONGODB_URI, async (db) => {
-      console.log("📡 Fetching all deals directly from MongoDB...");
+      // Fixed pagination limit (always 20 cards per page)
+      const parsedPage = parseInt(query.page || "1", 10);
+      const page = Math.max(1, Number.isNaN(parsedPage) ? 1 : parsedPage);
+      const limit = 20;
+      const skip = (page - 1) * limit;
 
-      // Fetch all documents from the 'deals' collection
-      const deals = await db.collection("deals").find({}).toArray();
+      // Optional case-insensitive regex filter on deal_name
+      const filter = {};
+      if (dealName) {
+        filter.deal_name = { $regex: escapeRegex(dealName), $options: "i" };
+      }
 
-      // Standardize the shape so mobile clients get a clean, consistent response
-      const orders = deals.map((deal) => {
-        const rawStatus = deal.Site_Survey_Status || deal.siteSurveyStatus || "";
-        const cleanedSurveyStatus = rawStatus.toLowerCase().replace("-", "").trim();
+      // Fetch only fields used in the response mapping
+      const projection = {
+        _id: 1,
+        id: 1,
+        deal_id: 1,
+        deal_name: 1,
+        name: 1,
+        Contact_Name: 1,
+        Mobile: 1,
+        mobile: 1,
+        Contact_Number: 1,
+        WhatsApp_Number: 1,
+        whatsappNo: 1,
+        Email: 1,
+        email: 1,
+        city: 1,
+        City: 1,
+        street: 1,
+        address: 1,
+        Address_Coordinates_Latitude: 1,
+        Latitude: 1,
+        latitude: 1,
+        Address_Coordinates_Longitude: 1,
+        Longitude: 1,
+        longitude: 1,
+        Description: 1,
+        comment: 1,
+        Site_Survey_Status: 1,
+        siteSurveyStatus: 1,
+        Created_Time: 1,
+        date: 1,
+        createdAt: 1
+      };
 
-        return {
-          id: deal._id ? deal._id.toString() : deal.id,
-          deal_id: deal.deal_id || deal.id || null,
-          name: deal.deal_name || deal.name || (deal.Contact_Name ? deal.Contact_Name.name : "Unknown Customer"),
-          mobile: deal.Mobile || deal.mobile || deal.Contact_Number || null,
-          whatsappNo: deal.WhatsApp_Number || deal.whatsappNo || null,
-          email: deal.Email || deal.email || null,
+      return await withDatabase(MONGODB_URI, async (db) => {
+        const dealsCollection = db.collection("deals");
 
-          city: deal.city || deal.City || null,
-          address: deal.street || deal.address || null,
-          latitude: deal.Address_Coordinates_Latitude || deal.Latitude || deal.latitude || null,
-          longitude: deal.Address_Coordinates_Longitude || deal.Longitude || deal.longitude || null,
+        // Run paginated query (sorted by built-in _id index) and total count concurrently
+        const [deals, totalOrders] = await Promise.all([
+          dealsCollection
+            .find(filter, { projection })
+            .sort({ _id: -1 }) // Newest inserted deals first, deterministic order
+            .skip(skip)
+            .limit(limit)
+            .toArray(),
+          dealsCollection.countDocuments(filter)
+        ]);
 
-          comment: deal.Description || deal.comment || "",
+        // Standardize the shape so mobile clients get a clean, consistent response
+        const orders = deals.map((deal) => {
+          const rawStatus = deal.Site_Survey_Status || deal.siteSurveyStatus || "";
+          const cleanedSurveyStatus = rawStatus.toLowerCase().replace("-", "").trim();
 
-          siteSurveyStatus: cleanedSurveyStatus || "accepted",
+          return {
+            id: deal._id ? deal._id.toString() : deal.id,
+            deal_id: deal.deal_id || deal.id || null,
+            name: deal.deal_name || deal.name || (deal.Contact_Name ? deal.Contact_Name.name : "Unknown Customer"),
+            mobile: deal.Mobile || deal.mobile || deal.Contact_Number || null,
+            whatsappNo: deal.WhatsApp_Number || deal.whatsappNo || null,
+            email: deal.Email || deal.email || null,
 
-          date: deal.Created_Time || deal.date || deal.createdAt || null
-        };
+            city: deal.city || deal.City || null,
+            address: deal.street || deal.address || null,
+            latitude: deal.Address_Coordinates_Latitude || deal.Latitude || deal.latitude || null,
+            longitude: deal.Address_Coordinates_Longitude || deal.Longitude || deal.longitude || null,
+
+            comment: deal.Description || deal.comment || "",
+
+            siteSurveyStatus: cleanedSurveyStatus || "accepted",
+
+            date: deal.Created_Time || deal.date || deal.createdAt || null
+          };
+        });
+
+        const totalPages = Math.ceil(totalOrders / limit);
+        const hasMore = page < totalPages;
+
+        console.log(
+          `📡 Orders fetch${dealName ? ` [deal_name="${dealName}"]` : ""} - Page ${page}/${totalPages || 1} loaded. Sent ${orders.length} records (Total: ${totalOrders}).`
+        );
+
+        return c.json(
+          {
+            success: true,
+            orders,
+            pagination: {
+              total: totalOrders,
+              page,
+              limit,
+              totalPages,
+              hasMore // Tells React Native's onEndReached whether to fetch next page
+            }
+          },
+          200
+        );
       });
-
-      return c.json(orders);
-    });
-  } catch (err) {
-    console.error("❌ GetOrders (DB Fetch) Error Exception:", err.message);
-    return c.json({ error: "Internal server error" }, 500);
-  }
-};
+    } catch (err) {
+      console.error("❌ GetOrders (DB Fetch) Error Exception:", err.message);
+      return c.json({ error: "Internal server error" }, 500);
+    }
+  };
 
 export const deleteOrder = async (c) => {
   try {
